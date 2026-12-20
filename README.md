@@ -90,7 +90,7 @@ Set `MODEL` in `config/config.local.env` or pass it as an argument to `./up.sh <
 
 For gated/private models, add `HF_TOKEN=hf_...` to `config/config.local.env`.
 
-### Per-Model Parameter Overrides
+### Per-Model Parameter Overrides & External `mmproj`
 
 Create `config/presets.local.ini` to override `llama-server` parameters (`ctx-size`, `cache-type-k/v`, `mmproj`, etc.) for specific models:
 
@@ -100,6 +100,8 @@ ctx-size = 32768
 cache-type-k = q8_0
 cache-type-v = q8_0
 ```
+
+If a community GGUF repository does not bundle an `mmproj` file, you can also attach an `mmproj` from the official repository (via `hf:owner/repo` or file URL) directly in `config/models.local.txt`
 
 ### Downloading Models
 

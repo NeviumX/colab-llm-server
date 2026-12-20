@@ -1,6 +1,7 @@
 # モデルのカタログ。1 行につき次のいずれかの形式で書く。
 #   <URL または hf:owner/repo:pattern>
 #   <URL または hf:owner/repo:pattern> <保存名またはエイリアス>
+#   <URL または hf:owner/repo:pattern> [エイリアス] mmproj=<別リポジトリの hf:owner/repo[:pat] または URL または Driveパス>
 #
 # 自分用の定義は同じフォルダーに models.local.txt を作って書く（git 管理外）。
 # 対話画面で貼り付けた URL も、ダウンロード成功後に models.local.txt へ自動で追記される。

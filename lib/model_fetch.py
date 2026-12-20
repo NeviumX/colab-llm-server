@@ -58,6 +58,7 @@ TEXTS = {
         "range_unsupported": "範囲指定リクエスト（Range）が拒否されました。",
         "not_found": "指定されたモデルが見つかりません: {spec}",
         "hf_no_match": "Hugging Face リポジトリ {repo} に条件 '{pattern}' に一致する GGUF が見つかりません。",
+        "hf_no_mmproj": "Hugging Face リポジトリ {repo} に mmproj GGUF が見つかりません。",
         "hf_ambiguous": "Hugging Face リポジトリ {repo} に複数の量子化モデルが一致しました。より具体的に指定してください: {choices}",
         "no_drive_mount": "Google ドライブがマウントされていないため、ドライブへの保存はできません。",
         "downloading_url": "URL からダウンロード中",
@@ -88,6 +89,7 @@ TEXTS = {
         "range_unsupported": "Server did not honor HTTP Range request.",
         "not_found": "Model not found: {spec}",
         "hf_no_match": "No GGUF matching '{pattern}' found in Hugging Face repo {repo}.",
+        "hf_no_mmproj": "No mmproj GGUF found in Hugging Face repo {repo}.",
         "hf_ambiguous": "Multiple GGUF models matched in {repo}; specify more precisely: {choices}",
         "no_drive_mount": "Google Drive is not mounted; cannot save to Drive.",
         "downloading_url": "Downloading from URL",
@@ -323,7 +325,7 @@ class DriveApi:
         self.token, self.expires, self.failed_until = "", 0.0, 0.0
         self.rejected = ""
         self.folder_cache = {}
-        self.tree_cache = (0.0, [])
+        self.tree_cache = (None, [])
         self.lock = threading.Lock()
 
     def _sent_token(self, now):
@@ -471,7 +473,7 @@ class DriveApi:
         """Drive API だけで MyDrive/<DRIVE_FOLDER>/models 配下の [(rel_path, size), ...] を返す。"""
         now = time.monotonic()
         cached_at, cached = self.tree_cache
-        if now - cached_at < ttl:
+        if cached_at is not None and now - cached_at < ttl:
             return list(cached)
         try:
             root_id = self._models_root_id()
@@ -628,6 +630,11 @@ class ModelManager:
         )
         catalog = model_sources.read_catalog_files(*self.catalog_files)
         presets = model_sources.read_presets_ini(*self.preset_files)
+        meta = model_sources.read_model_meta(self.state_dir)
+        alias_to_staged = {}
+        for staged_id, mdata in meta.items():
+            for a in (mdata.get("aliases") or []):
+                alias_to_staged[a] = staged_id
 
         combined = {}
 
@@ -659,13 +666,22 @@ class ModelManager:
 
         for mid, g in vm_groups.items():
             if g["complete"]:
+                saved_mm = (meta.get(mid) or {}).get("mmproj_rel", "")
                 upsert(mid, on_vm=True, size=g["size"], primary=g["primary"], shards=g["shards"],
-                       mmproj=g["mmproj"] or combined.get(mid, {}).get("mmproj", ""))
+                       mmproj=saved_mm or g["mmproj"] or combined.get(mid, {}).get("mmproj", ""))
 
         for mid, item in catalog.items():
+            staged_target = alias_to_staged.get(mid, "")
+            if staged_target and staged_target in combined and not item.get("explicit_alias"):
+                # 暗黙エイリアスに対応する実ファイルが既にステージ済みなら重複表示しない
+                combined[staged_target]["in_catalog"] = True
+                if item.get("mmproj") and not combined[staged_target].get("mmproj"):
+                    combined[staged_target]["mmproj"] = item["mmproj"]
+                continue
             cur = combined.get(mid)
             primary = cur["primary"] if cur else (item["filename"] or f"{mid}.gguf")
-            upsert(mid, in_catalog=True, primary=primary, source=item["source"])
+            upsert(mid, in_catalog=True, primary=primary, source=item["source"],
+                   mmproj=item.get("mmproj") or (cur or {}).get("mmproj", ""))
 
         for mid, opts in presets.items():
             if mid == "*":
@@ -804,27 +820,17 @@ class ModelManager:
                 "url": dl_url,
             })
 
+        mm_item = self._resolve_mmproj_plan(
+            mmproj_spec=mmproj_spec,
+            same_repo=repo,
+            same_commit=commit,
+            same_siblings=siblings,
+            auto_rfile=chosen.get("mmproj", ""),
+        )
         mmproj_rel = ""
-        if mmproj_spec.lower() != "none":
-            mm_rfile = ""
-            if mmproj_spec and mmproj_spec != "auto":
-                mm_candidates = [r for r, _ in siblings if mmproj_spec.lower() in r.lower() and model_sources.is_mmproj_filename(r)]
-                if mm_candidates:
-                    mm_rfile = mm_candidates[0]
-            elif chosen.get("mmproj"):
-                mm_rfile = chosen["mmproj"]
-            else:
-                all_mm = [r for r, _ in siblings if model_sources.is_mmproj_filename(r)]
-                if all_mm:
-                    f16 = [r for r in all_mm if "f16" in r.lower() or "bf16" in r.lower()]
-                    mm_rfile = (f16 or all_mm)[0]
-            if mm_rfile:
-                mmproj_rel = to_local_rel(mm_rfile)
-                files_plan.append({
-                    "rel": mmproj_rel,
-                    "size": size_map.get(mm_rfile, 0),
-                    "url": f"{HF_BASE}/{repo}/resolve/{quote(commit, safe='')}/{quote(mm_rfile, safe='/')}",
-                })
+        if mm_item:
+            mmproj_rel = mm_item["rel"]
+            files_plan.append(mm_item)
 
         primary_rel = files_plan[0]["rel"]
         return {
@@ -834,6 +840,145 @@ class ModelManager:
             "files": files_plan,
             "recorded_source": f"hf:{repo}:{pat}" if pat else f"hf:{repo}",
         }
+
+    def _query_hf_siblings(self, repo, rev=""):
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+            raise Failure(t("hf_url"))
+        api_url = f"{HF_BASE}/api/models/{repo}"
+        if rev:
+            api_url += f"/revision/{quote(rev, safe='')}"
+        api_url += "?blobs=true"
+        try:
+            with open_url(api_url, token=self._hf_token(), allow_json=True) as resp:
+                info = json.loads(resp.read() or b"{}")
+        except HTTPError as err:
+            hint = t("hint_auth") if err.code in {401, 403} and not self._hf_token() else ""
+            raise Failure(t("http_error", status=err.code, hint=hint)) from None
+        except URLError as err:
+            raise Failure(str(err.reason)) from None
+        commit = info.get("sha") or rev or "main"
+        siblings = [
+            (s["rfilename"], int(s.get("size") or 0))
+            for s in (info.get("siblings") or [])
+            if isinstance(s, dict) and str(s.get("rfilename", "")).lower().endswith(".gguf")
+        ]
+        return commit, siblings
+
+    def _resolve_mmproj_plan(self, mmproj_spec="", same_repo="", same_commit="", same_siblings=None, auto_rfile=""):
+        """同一リポジトリ・別 HF リポジトリ (hf:... または owner/repo)・直接 URL (https://...)・Drive パスのいずれからでも mmproj を解決する。"""
+        spec = (mmproj_spec or "").strip()
+        if spec.lower() == "none":
+            return None
+
+        # hf: が省略された owner/repo[:pattern][@rev] 形式も、ローカル/Drive に該当 .gguf が無ければ HF リポジトリとして扱う
+        if (
+            spec
+            and not spec.startswith(("hf:", "https://", "http://", "drive:", "/"))
+            and re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:[:@][^\s]+)?", spec)
+            and not spec.split(":", 1)[0].split("@", 1)[0].lower().endswith(".gguf")
+        ):
+            cand_rel = spec + ("" if spec.lower().endswith(".gguf") else ".gguf")
+            if ":" in spec or "@" in spec or not (
+                (self.vm_models / cand_rel).is_file()
+                or (self.drive_mounted() and (self.drive_models / cand_rel).is_file())
+            ):
+                spec = "hf:" + spec
+
+        # 1. 別または明示された Hugging Face リポジトリ (例: hf:meta-models/Muse-Glimmer-1.5-30B-GGUF[:pattern][@rev])
+        if spec.startswith("hf:"):
+            body = spec[3:].strip()
+            rev = ""
+            if "@" in body:
+                body, rev = body.rsplit("@", 1)
+            if ":" in body:
+                mm_repo, mm_pat = body.split(":", 1)
+            else:
+                mm_repo, mm_pat = body, ""
+            commit, siblings = self._query_hf_siblings(mm_repo.strip(), rev.strip())
+            size_map = dict(siblings)
+            mm_all = [r for r, _ in siblings if model_sources.is_mmproj_filename(r)]
+            if mm_pat:
+                pl = mm_pat.lower()
+                pool = mm_all or [r for r, _ in siblings]
+                if "*" in mm_pat or "?" in mm_pat:
+                    cands = [r for r in pool if fnmatch.fnmatch(r.lower(), pl) or fnmatch.fnmatch(PurePosixPath(r).name.lower(), pl)]
+                else:
+                    cands = [r for r in pool if PurePosixPath(r).name.lower() == pl or PurePosixPath(r).stem.lower() == pl]
+                    if not cands:
+                        cands = [r for r in pool if pl in r.lower()]
+            else:
+                cands = mm_all
+            if not cands:
+                raise Failure(t("hf_no_mmproj", repo=mm_repo))
+            prefer = [r for r in cands if "f16" in r.lower() or "bf16" in r.lower()]
+            chosen_r = (prefer or cands)[0]
+            rel = f"{mm_repo.strip().replace('/', '__')}/{PurePosixPath(chosen_r).name}"
+            return {
+                "rel": rel,
+                "size": size_map.get(chosen_r, 0),
+                "url": f"{HF_BASE}/{mm_repo.strip()}/resolve/{quote(commit, safe='')}/{quote(chosen_r, safe='/')}",
+            }
+
+        # 2. 直接の URL (例: https://huggingface.co/.../blob/main/mmproj-....gguf)
+        if spec.startswith(("https://", "http://")):
+            dl_url, fname, is_hf = normalize_hf_file_url(spec)
+            if not fname:
+                raise Failure(t("bad_url", spec=spec))
+            if not fname.lower().endswith(".gguf"):
+                fname += ".gguf"
+            if is_hf:
+                uparts = [unquote(p) for p in urlsplit(dl_url).path.split("/") if p]
+                rel = f"{uparts[0]}__{uparts[1]}/{fname}" if len(uparts) >= 2 else fname
+            else:
+                rel = fname
+            return {"rel": rel, "size": 0, "url": dl_url}
+
+        # 3. 同一 HF リポジトリ内の自動検出またはファイル名部分指定
+        siblings = list(same_siblings or [])
+        if siblings and same_repo:
+            size_map = dict(siblings)
+            mm_rfile = ""
+            if spec and spec != "auto":
+                sl = spec.removeprefix("drive:").lower()
+                cands = [r for r, _ in siblings if sl in r.lower() and model_sources.is_mmproj_filename(r)]
+                if cands:
+                    mm_rfile = cands[0]
+            elif auto_rfile:
+                mm_rfile = auto_rfile
+            else:
+                all_mm = [r for r, _ in siblings if model_sources.is_mmproj_filename(r)]
+                if all_mm:
+                    f16 = [r for r in all_mm if "f16" in r.lower() or "bf16" in r.lower()]
+                    mm_rfile = (f16 or all_mm)[0]
+            if mm_rfile:
+                rel = f"{same_repo.replace('/', '__')}/{PurePosixPath(mm_rfile).name}"
+                return {
+                    "rel": rel,
+                    "size": size_map.get(mm_rfile, 0),
+                    "url": f"{HF_BASE}/{same_repo}/resolve/{quote(same_commit or 'main', safe='')}/{quote(mm_rfile, safe='/')}",
+                }
+
+        # 4. VM ローカルまたは Google Drive 上のパス / ファイル名
+        if not spec or spec == "auto":
+            if auto_rfile and model_sources.valid_rel_path(auto_rfile):
+                l_ent = self.ledger.entries().get(auto_rfile) or {}
+                return {"rel": auto_rfile, "size": int(l_ent.get("size") or 0), "url": l_ent.get("url", "")}
+            return None
+
+        rel = spec.removeprefix("drive:").strip("/")
+        if not rel.lower().endswith(".gguf"):
+            rel += ".gguf"
+        # サブフォルダーが省略されている場合、VM や Drive 上にある同名 mmproj を探す
+        all_known = dict(self.scan_drive_files())
+        all_known.update(dict(self.scan_local_tree(self.vm_models)))
+        if rel not in all_known and "/" not in rel:
+            matches = [k for k in all_known if PurePosixPath(k).name.lower() == rel.lower()]
+            if len(matches) == 1:
+                rel = matches[0]
+        if model_sources.valid_rel_path(rel):
+            l_ent = self.ledger.entries().get(rel) or {}
+            return {"rel": rel, "size": int(all_known.get(rel) or l_ent.get("size") or 0), "url": l_ent.get("url", "")}
+        return None
 
     # ---- 空き容量確保 (LRU) ----
 
@@ -1046,40 +1191,71 @@ class ModelManager:
         """モデル指定文字列を解決し、取得すべきファイルリストを含む計画辞書を返す。"""
         spec = (spec or "").strip()
         repo = (repo or "").strip()
-        if repo and not spec.startswith(("https://", "http://", "hf:", "drive:")):
-            return self.resolve_hf_repo(repo, explicit_pattern=pattern or spec, explicit_rev=revision, mmproj_spec=mmproj_spec)
+        aliases = []
 
-        # カタログやプリセットのエイリアス展開
+        # カタログやプリセットのエイリアス・外部 mmproj 設定を展開
         catalog = model_sources.read_catalog_files(*self.catalog_files)
         presets = model_sources.read_presets_ini(*self.preset_files)
         cid = model_sources.canonical_model_id(spec)
+        base_cid = PurePosixPath(cid).name
+
+        for p_key in (cid, base_cid):
+            if p_key in presets and not mmproj_spec and presets[p_key].get("mmproj"):
+                mmproj_spec = presets[p_key]["mmproj"]
+
+        # spec が既にステージ済みの実 ID (owner__repo/stem) で、カタログ側に対応行がある場合も mmproj を引き継ぐ
+        meta = model_sources.read_model_meta(self.state_dir)
+        for m_alias in (meta.get(cid) or {}).get("aliases") or []:
+            if m_alias in catalog and not mmproj_spec and catalog[m_alias].get("mmproj"):
+                mmproj_spec = catalog[m_alias]["mmproj"]
+            if m_alias in presets and not mmproj_spec and presets[m_alias].get("mmproj"):
+                mmproj_spec = presets[m_alias]["mmproj"]
+
+        if repo and not spec.startswith(("https://", "http://", "hf:", "drive:")):
+            return self.resolve_hf_repo(repo, explicit_pattern=pattern or spec, explicit_rev=revision, mmproj_spec=mmproj_spec)
+
         if cid in presets and not (self.vm_models / f"{cid}.gguf").is_file():
             popts = presets[cid]
-            if not mmproj_spec and popts.get("mmproj"):
-                mmproj_spec = popts["mmproj"]
             if "hf" in popts:
                 plan = self.resolve_hf_repo(popts["hf"], explicit_rev=revision, mmproj_spec=mmproj_spec)
-                plan["id"] = cid
+                plan["aliases"] = [cid]
                 return plan
             if "url" in popts:
+                aliases.append(cid)
                 spec = popts["url"]
+
         if cid in catalog and not spec.startswith(("https://", "http://", "hf:", "drive:")):
-            # VM か Drive に既に実体があればそちらを優先しつつ URL も添える
+            c_item = catalog[cid]
+            aliases.append(cid)
+            if not mmproj_spec and c_item.get("mmproj"):
+                mmproj_spec = c_item["mmproj"]
             discovered = self.discover_models()
             d_entry = discovered.get(cid)
             if not (d_entry and (d_entry["on_vm"] or d_entry["on_drive"])):
-                c_item = catalog[cid]
                 c_src = c_item["source"]
                 if c_src.startswith("hf:"):
                     plan = self.resolve_hf_repo(c_src[3:], explicit_rev=revision, mmproj_spec=mmproj_spec)
+                    plan["aliases"] = aliases
                     return plan
-                return self._plan_from_url(c_src, explicit_filename=c_item["filename"], mmproj_spec=mmproj_spec)
+                plan = self._plan_from_url(c_src, explicit_filename=c_item["filename"], mmproj_spec=mmproj_spec)
+                plan["aliases"] = aliases
+                return plan
 
         if spec.startswith("hf:"):
-            return self.resolve_hf_repo(spec[3:], explicit_pattern=pattern, explicit_rev=revision, mmproj_spec=mmproj_spec)
+            # カタログに同じ hf: ソースが登録されていれば、そこに書かれた mmproj やエイリアスも引き継ぐ
+            for k, c_item in catalog.items():
+                if c_item["source"] == spec:
+                    aliases.append(k)
+                    if not mmproj_spec and c_item.get("mmproj"):
+                        mmproj_spec = c_item["mmproj"]
+            plan = self.resolve_hf_repo(spec[3:], explicit_pattern=pattern, explicit_rev=revision, mmproj_spec=mmproj_spec)
+            plan["aliases"] = aliases
+            return plan
 
         if spec.startswith(("https://", "http://")):
-            return self._plan_from_url(spec, mmproj_spec=mmproj_spec)
+            plan = self._plan_from_url(spec, mmproj_spec=mmproj_spec)
+            plan["aliases"] = aliases
+            return plan
 
         # drive: 明示パス または /content/drive/MyDrive/... パス
         rel = spec
@@ -1096,32 +1272,37 @@ class ModelManager:
         matched_id = self.match_discovered_id(rel)
         if matched_id:
             info = self.discover_models()[matched_id]
+            for p_key in (matched_id, PurePosixPath(matched_id).name):
+                if p_key in presets and not mmproj_spec and presets[p_key].get("mmproj"):
+                    mmproj_spec = presets[p_key]["mmproj"]
+                if p_key in catalog and not mmproj_spec and catalog[p_key].get("mmproj"):
+                    mmproj_spec = catalog[p_key]["mmproj"]
             src_url = info.get("source", "")
             if src_url.startswith("hf:") and not info["on_vm"] and not info["on_drive"]:
-                return self.resolve_hf_repo(src_url[3:], explicit_rev=revision, mmproj_spec=mmproj_spec)
+                plan = self.resolve_hf_repo(src_url[3:], explicit_rev=revision, mmproj_spec=mmproj_spec)
+                plan["aliases"] = list(set(aliases + [matched_id]))
+                return plan
             if src_url.startswith(("https://", "http://")) and not info["on_vm"] and not info["on_drive"]:
-                return self._plan_from_url(src_url, explicit_filename=PurePosixPath(info["primary"]).name, mmproj_spec=mmproj_spec)
+                plan = self._plan_from_url(src_url, explicit_filename=PurePosixPath(info["primary"]).name, mmproj_spec=mmproj_spec)
+                plan["aliases"] = list(set(aliases + [matched_id]))
+                return plan
             ledger_entries = self.ledger.entries()
             files_plan = []
             for s_rel in info["shards"]:
                 l_ent = ledger_entries.get(s_rel) or {}
                 files_plan.append({"rel": s_rel, "size": int(l_ent.get("size") or 0), "url": l_ent.get("url", "")})
+            mm_item = self._resolve_mmproj_plan(mmproj_spec=mmproj_spec, auto_rfile=info.get("mmproj", ""))
             mm_rel = ""
-            if mmproj_spec.lower() != "none":
-                mm_rel = mmproj_spec if (mmproj_spec and mmproj_spec != "auto") else info.get("mmproj", "")
-                if mm_rel and not mm_rel.lower().endswith(".gguf"):
-                    mm_rel += ".gguf"
-                if mm_rel and model_sources.valid_rel_path(mm_rel):
-                    l_ent = ledger_entries.get(mm_rel) or {}
-                    files_plan.append({"rel": mm_rel, "size": int(l_ent.get("size") or 0), "url": l_ent.get("url", "")})
-                else:
-                    mm_rel = ""
+            if mm_item:
+                mm_rel = mm_item["rel"]
+                files_plan.append(mm_item)
             return {
                 "id": matched_id,
                 "primary": info["primary"],
                 "mmproj": mm_rel,
                 "files": files_plan,
                 "recorded_source": "",
+                "aliases": aliases,
             }
 
         # まだ一覧キャッシュに無い Drive 上の単一/分割パスを直接試す
@@ -1130,12 +1311,19 @@ class ModelManager:
         if not model_sources.valid_rel_path(rel):
             raise Failure(t("bad_url", spec=spec))
         shards = model_sources.shard_rel_paths(rel)
+        files_plan = [{"rel": s, "size": 0, "url": ""} for s in shards]
+        mm_item = self._resolve_mmproj_plan(mmproj_spec=mmproj_spec)
+        mm_rel = ""
+        if mm_item:
+            mm_rel = mm_item["rel"]
+            files_plan.append(mm_item)
         return {
             "id": model_sources.canonical_model_id(shards[0]),
             "primary": shards[0],
-            "mmproj": "",
-            "files": [{"rel": s, "size": 0, "url": ""} for s in shards],
+            "mmproj": mm_rel,
+            "files": files_plan,
             "recorded_source": "",
+            "aliases": aliases,
         }
 
     def _plan_from_url(self, url, explicit_filename="", mmproj_spec=""):
@@ -1157,16 +1345,11 @@ class ModelManager:
         else:
             files_plan.append({"rel": fname, "size": 0, "url": dl_url})
 
+        mm_item = self._resolve_mmproj_plan(mmproj_spec=mmproj_spec)
         mm_rel = ""
-        if mmproj_spec and mmproj_spec not in {"auto", "none"}:
-            if mmproj_spec.startswith(("https://", "http://")):
-                mm_url, mm_name, _ = normalize_hf_file_url(mmproj_spec)
-                if mm_name:
-                    mm_rel = mm_name
-                    files_plan.append({"rel": mm_rel, "size": 0, "url": mm_url})
-            elif model_sources.valid_rel_path(mmproj_spec):
-                mm_rel = mmproj_spec
-                files_plan.append({"rel": mm_rel, "size": 0, "url": ""})
+        if mm_item:
+            mm_rel = mm_item["rel"]
+            files_plan.append(mm_item)
 
         return {
             "id": model_sources.canonical_model_id(shards[0]),
@@ -1223,6 +1406,13 @@ class ModelManager:
                 )
 
             mm_path = str(self.vm_models / plan["mmproj"]) if plan["mmproj"] else ""
+            model_sources.update_model_meta(
+                self.state_dir,
+                plan["id"],
+                mmproj_rel=plan["mmproj"],
+                mmproj_path=mm_path,
+                aliases=plan.get("aliases") or (),
+            )
             return {
                 "id": plan["id"],
                 "model_path": str(self.vm_models / plan["primary"]),

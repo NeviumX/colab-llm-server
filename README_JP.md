@@ -90,9 +90,10 @@ KV_CACHE_V=q8_0
 
 非公開・ゲート付きのモデルを使うときは、`config/config.local.env` に `HF_TOKEN=hf_...` を書きます。
 
-### モデルごとに設定を変える
+### モデルごとに設定を変える・別リポジトリの mmproj を使う
 
 特定のモデルだけコンテキスト長や KV キャッシュ量子化、`mmproj` を変えたいときは、`config/presets.local.ini` を作って書きます。
+量子化リポジトリ側に `mmproj` が同梱されていない場合でも、公式リポジトリ（`hf:owner/repo`）や URL を指定して組み合わせられます。
 
 ```ini
 [Qwen3-32B-Q4_K_M]
@@ -100,6 +101,8 @@ ctx-size = 32768
 cache-type-k = q8_0
 cache-type-v = q8_0
 ```
+
+また、`config/models.local.txt` の行末に `mmproj=...` を直接書くことでも別リポジトリの `mmproj` を紐付けられます（一度ダウンロードされた公式 `mmproj` は複数のモデル間で共有されます）。
 
 ### モデルを追加でダウンロードする
 

@@ -222,7 +222,12 @@ class Ledger:
 
 def read_catalog_files(*paths):
     """カタログファイルを順に読み、後から読んだもので同じ名前を上書きする。
-    返り値: dict[alias_or_id] -> {'id': id, 'source': url_or_hf, 'filename': optional_filename}
+    1 行の書式:
+      <URL または hf:owner/repo:quant> [エイリアスまたは保存名] [mmproj=<URL または hf:owner/repo[:pat] または Driveパス>]
+    返り値: dict[alias_or_id] -> {
+        'id': id, 'source': url_or_hf, 'filename': optional_filename,
+        'mmproj': optional_mmproj_spec, 'explicit_alias': bool,
+    }
     """
     items = {}
     for p in paths:
@@ -236,17 +241,69 @@ def read_catalog_files(*paths):
             line = raw.split("#", 1)[0].strip()
             if not line:
                 continue
-            parts = line.split(None, 1)
-            source = parts[0].strip()
-            alias = parts[1].strip() if len(parts) > 1 else ""
+            tokens = line.split()
+            source = tokens[0].strip()
+            alias = ""
+            mmproj = ""
+            for tok in tokens[1:]:
+                if tok.lower().startswith("mmproj="):
+                    mmproj = tok.split("=", 1)[1].strip()
+                elif not alias:
+                    alias = tok.strip()
+            explicit_alias = bool(alias)
             if not alias:
                 alias = infer_alias_from_source(source)
             if not alias:
                 continue
             mid = canonical_model_id(alias)
             filename = alias if alias.lower().endswith(".gguf") else ""
-            items[mid] = {"id": mid, "source": source, "filename": filename}
+            prev = items.get(mid) or {}
+            items[mid] = {
+                "id": mid,
+                "source": source,
+                "filename": filename,
+                "mmproj": mmproj or prev.get("mmproj", ""),
+                "explicit_alias": explicit_alias,
+            }
     return items
+
+
+# ---- ステージ済みモデルのメタ情報 (別リポジトリの mmproj 紐付け・エイリアス解決) ----
+
+def read_model_meta(state_dir):
+    if not state_dir:
+        return {}
+    path = Path(state_dir) / "model-meta.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, TypeError):
+        return {}
+
+
+def update_model_meta(state_dir, model_id, mmproj_rel="", mmproj_path="", aliases=()):
+    if not state_dir or not model_id:
+        return
+    state_dir = Path(state_dir)
+    path = state_dir / "model-meta.json"
+    lock_path = state_dir / "meta.lock"
+    with locked(lock_path):
+        meta = read_model_meta(state_dir)
+        cur = dict(meta.get(model_id) or {})
+        if mmproj_rel:
+            cur["mmproj_rel"] = mmproj_rel
+        if mmproj_path:
+            cur["mmproj_path"] = mmproj_path
+        existing_aliases = set(cur.get("aliases") or [])
+        for a in (aliases or ()):
+            if a and a != model_id:
+                existing_aliases.add(a)
+        if existing_aliases:
+            cur["aliases"] = sorted(existing_aliases)
+        meta[model_id] = cur
+        tmp = path.with_name("." + path.name + "." + secrets.token_hex(4) + ".tmp")
+        tmp.write_text(json.dumps(meta, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
 
 
 def infer_alias_from_source(source):

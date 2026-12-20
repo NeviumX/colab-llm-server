@@ -98,8 +98,18 @@ class RouterSupervisor:
             candidate = headers.get("X-Api-Key").strip()
         return bool(candidate) and hmac.compare_digest(candidate.encode("utf-8"), self.api_key.encode("utf-8"))
 
+    def _configured_mmproj_spec(self, mid, presets, catalog, meta_entry):
+        for key in [mid, PurePosixPath(mid).name] + list(meta_entry.get("aliases") or []):
+            if key in presets and presets[key].get("mmproj"):
+                return presets[key]["mmproj"]
+            if key in catalog and catalog[key].get("mmproj"):
+                return catalog[key]["mmproj"]
+        return ""
+
     def _build_staged_sections(self):
         presets = model_sources.read_presets_ini(*self.manager.preset_files)
+        catalog = model_sources.read_catalog_files(*self.manager.catalog_files)
+        meta = model_sources.read_model_meta(self.state_dir)
         vm_files = self.manager.scan_local_tree(self.manager.vm_models)
         vm_groups = model_sources.group_gguf_files(vm_files)
 
@@ -107,23 +117,38 @@ class RouterSupervisor:
         for mid, g in vm_groups.items():
             if not g["complete"]:
                 continue
+            m_entry = meta.get(mid) or {}
             opts = dict(presets.get("*", {}))
-            opts.update(presets.get(mid, {}))
+            for key in list(m_entry.get("aliases") or []) + [PurePosixPath(mid).name, mid]:
+                if key in presets:
+                    opts.update(presets[key])
             # model / url / hf のうち llama-server に渡す実ファイルパスで上書き
             opts.pop("url", None)
             opts.pop("hf", None)
             opts["model"] = str(self.manager.vm_models / g["primary"])
-            mm = opts.get("mmproj", "")
-            if mm and not mm.startswith("/"):
-                mm_cand = self.manager.vm_models / mm
-                if mm_cand.is_file():
-                    opts["mmproj"] = str(mm_cand)
-                else:
-                    opts.pop("mmproj", None)
-            elif not mm and g.get("mmproj"):
-                mm_cand = self.manager.vm_models / g["mmproj"]
-                if mm_cand.is_file():
-                    opts["mmproj"] = str(mm_cand)
+
+            mm_cfg = opts.pop("mmproj", "") or self._configured_mmproj_spec(mid, presets, catalog, m_entry)
+            mm_resolved = ""
+            if mm_cfg.lower() != "none":
+                # 1. model-meta.json に記録された取得済み mmproj
+                if m_entry.get("mmproj_rel") and (self.manager.vm_models / m_entry["mmproj_rel"]).is_file():
+                    mm_resolved = str(self.manager.vm_models / m_entry["mmproj_rel"])
+                elif m_entry.get("mmproj_path") and Path(m_entry["mmproj_path"]).is_file():
+                    mm_resolved = m_entry["mmproj_path"]
+                # 2. presets 等に直接ローカルファイル名 / パスが書かれている場合
+                elif mm_cfg and not mm_cfg.startswith(("hf:", "https://", "http://")):
+                    rel_mm = mm_cfg.removeprefix("drive:").strip("/")
+                    if not rel_mm.lower().endswith(".gguf"):
+                        rel_mm += ".gguf"
+                    if mm_cfg.startswith("/") and Path(mm_cfg).is_file():
+                        mm_resolved = mm_cfg
+                    elif (self.manager.vm_models / rel_mm).is_file():
+                        mm_resolved = str(self.manager.vm_models / rel_mm)
+                # 3. 同一サブフォルダー内の自動検出
+                elif not mm_cfg and g.get("mmproj") and (self.manager.vm_models / g["mmproj"]).is_file():
+                    mm_resolved = str(self.manager.vm_models / g["mmproj"])
+            if mm_resolved:
+                opts["mmproj"] = mm_resolved
             sections[mid] = opts
 
         for mid, rec in list(self.direct_fuse_records.items()):
@@ -133,10 +158,14 @@ class RouterSupervisor:
                 continue
             if mid in sections:
                 continue
+            m_entry = meta.get(mid) or {}
             opts = dict(presets.get("*", {}))
-            opts.update(presets.get(mid, {}))
+            for key in list(m_entry.get("aliases") or []) + [PurePosixPath(mid).name, mid]:
+                if key in presets:
+                    opts.update(presets[key])
             opts.pop("url", None)
             opts.pop("hf", None)
+            opts.pop("mmproj", None)
             opts["model"] = str(mpath)
             opts["mmap"] = "0"
             if rec.get("mmproj_path") and Path(rec["mmproj_path"]).is_file():
@@ -379,17 +408,37 @@ class RouterSupervisor:
                 return next(iter(self.registered_ids))
             return req
 
-        # すでに登録済みの ID と直接または正規化で一致するか調べる
+        # すでに登録済みの ID（または記録済みエイリアス）と一致するか調べる
         with self.lock:
             reg = set(self.registered_ids)
-        if req in reg:
-            return self._touch_and_verify(req)
         cid = model_sources.canonical_model_id(req)
-        if cid in reg:
-            return self._touch_and_verify(cid)
-        base_matches = [r for r in reg if PurePosixPath(r).name.lower() == PurePosixPath(cid).name.lower()]
-        if len(base_matches) == 1:
-            return self._touch_and_verify(base_matches[0])
+        meta = model_sources.read_model_meta(self.state_dir)
+        alias_hit = ""
+        for staged_id, m_entry in meta.items():
+            if staged_id in reg and cid in (m_entry.get("aliases") or []):
+                alias_hit = staged_id
+                break
+
+        candidate_reg = ""
+        if req in reg:
+            candidate_reg = req
+        elif cid in reg:
+            candidate_reg = cid
+        elif alias_hit:
+            candidate_reg = alias_hit
+        else:
+            base_matches = [r for r in reg if PurePosixPath(r).name.lower() == PurePosixPath(cid).name.lower()]
+            if len(base_matches) == 1:
+                candidate_reg = base_matches[0]
+
+        if candidate_reg:
+            # 後から外部 mmproj が設定された場合は、未取得の mmproj も揃える
+            presets = model_sources.read_presets_ini(*self.manager.preset_files)
+            catalog = model_sources.read_catalog_files(*self.manager.catalog_files)
+            mm_cfg = self._configured_mmproj_spec(candidate_reg, presets, catalog, meta.get(candidate_reg) or {})
+            sections = self._build_staged_sections()
+            if not (mm_cfg and mm_cfg.lower() != "none" and not (sections.get(candidate_reg) or {}).get("mmproj")):
+                return self._touch_and_verify(candidate_reg)
 
         # 未ステージのモデルを取得して models.ini を更新する
         matched_id = self.manager.match_discovered_id(req) or cid
