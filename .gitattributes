@@ -1,0 +1,7 @@
+*.sh       text eol=lf
+*.env      text eol=lf
+*.py       text eol=lf
+*.ini      text eol=lf
+*.txt      text eol=lf
+ssh_config text eol=lf
+*.bat      text eol=crlf

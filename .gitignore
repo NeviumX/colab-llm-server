@@ -1,0 +1,9 @@
+/docs
+.state/
+config/config.local.env
+config/*.local.txt
+config/*.local.ini
+config/drive-oauth-client.json
+drive-oauth-client.json
+__pycache__/
+*.pyc

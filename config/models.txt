@@ -1,0 +1,10 @@
+# モデルのカタログ。1 行につき次のいずれかの形式で書く。
+#   <URL または hf:owner/repo:pattern>
+#   <URL または hf:owner/repo:pattern> <保存名またはエイリアス>
+#
+# 自分用の定義は同じフォルダーに models.local.txt を作って書く（git 管理外）。
+# 対話画面で貼り付けた URL も、ダウンロード成功後に models.local.txt へ自動で追記される。
+#
+# 記述例:
+# https://huggingface.co/Qwen/Qwen2.5-7B-Instruct-GGUF/blob/main/qwen2.5-7b-instruct-q4_k_m.gguf
+# hf:bartowski/Qwen_Qwen3-14B-GGUF:Q4_K_M qwen3-14b
