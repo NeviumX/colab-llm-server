@@ -36,6 +36,8 @@ Commonly used settings:
 | Setting | Description | Default |
 |---|---|---|
 | `GPU` | Target GPU (`T4`, `L4`, `G4`, `H100`, `A100`) | `L4` |
+| `RETRY_UNTIL_ASSIGNED` | Set to `1` to keep retrying indefinitely until a GPU runtime is allocated | `0` |
+| `RETRY_INTERVAL_SEC` | Seconds to wait between GPU allocation retries | `30` |
 | `USE_DRIVE` | Google Drive mode: `ask`, `1` (mount + API), `api` (API only), or `0` | `ask` |
 | `SERVER_MODE` | `router` (dynamic multi-model switching) or `single` | `router` |
 | `MODEL` | Model to preload on startup (empty = interactive menu or idle start) | empty |

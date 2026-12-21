@@ -36,6 +36,8 @@ KV_CACHE_V=q8_0
 | 設定 | 意味 | 既定値 |
 |---|---|---|
 | `GPU` | 使う GPU。`T4`、`L4`、`G4`、`H100`、`A100` | `L4` |
+| `RETRY_UNTIL_ASSIGNED` | 1 にすると、GPU ランタイムを確保できるまでリトライを無制限に繰り返す | `0` |
+| `RETRY_INTERVAL_SEC` | ランタイム確保をリトライする間隔の秒数 | `30` |
 | `USE_DRIVE` | Google ドライブの使い方。`ask`、`1`（マウント+API）、`api`（APIのみ）、`0` | `ask` |
 | `SERVER_MODE` | `router`（クライアントからモデル切替可）または `single`（単一モデル固定） | `router` |
 | `MODEL` | 起動時にロードするモデル。空なら一覧から選択（Enter で未ロード即起動） | 空 |

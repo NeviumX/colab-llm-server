@@ -43,6 +43,9 @@ _m cmd_missing \
 _m bad_choice \
     "設定 %s の値 '%s' は無効です（有効な値: %s）。" \
     "Invalid value '%s' for %s (valid choices: %s)."
+_m bad_positive_int \
+    "設定 %s の値 '%s' は 1 以上の整数にしてください。" \
+    "Setting %s ('%s') must be an integer >= 1."
 _m no_runtime_skip_ssh \
     "ランタイム %s が存在しないため、SSH 接続をスキップします。" \
     "Runtime %s does not exist; skipping SSH."
@@ -88,8 +91,17 @@ _m runtime_creating \
     "ランタイムを作成しています: %s" \
     "Creating runtime: %s"
 _m runtime_create_failed \
-    "ランタイムの作成に失敗しました（GPU=%s）。" \
-    "Failed to create runtime (GPU=%s)."
+    "ランタイムの作成に失敗しました（GPU=%s）。空きが出るまで自動リトライする場合は config.local.env に RETRY_UNTIL_ASSIGNED=1 を設定してください。" \
+    "Failed to create runtime (GPU=%s). Set RETRY_UNTIL_ASSIGNED=1 in config.local.env to retry automatically until a GPU is available."
+_m runtime_retry_wait \
+    "GPU (%s) のランタイムを確保できませんでした（試行 #%s）。%s 秒後に再試行します...（Ctrl+C で中止）" \
+    "Could not allocate GPU (%s) runtime (attempt #%s). Retrying in %s seconds... (Ctrl+C to abort)"
+_m runtime_assigned_after_retry \
+    "試行 #%s でランタイムを確保しました！" \
+    "Runtime allocated on attempt #%s!"
+_m gpu_mismatch_retrying \
+    "割り当て GPU が条件と異なるため、ランタイムを停止して %s 秒後に取り直します..." \
+    "Stopping mismatched runtime and retrying in %s seconds..."
 _m ssh_connecting \
     "ランタイムへ SSH で接続しています..." \
     "Connecting to runtime via SSH..."

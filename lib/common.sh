@@ -26,6 +26,8 @@ exec 3<&0 </dev/null
 
 HF_TOKEN="${HF_TOKEN:-}"
 API_KEY="${API_KEY:-}"
+RETRY_UNTIL_ASSIGNED="${RETRY_UNTIL_ASSIGNED:-0}"
+RETRY_INTERVAL_SEC="${RETRY_INTERVAL_SEC:-30}"
 LLM_EXTRA_RUNNER_ENV="${LLM_EXTRA_RUNNER_ENV:-}"
 
 export COLAB_SESSION
@@ -90,6 +92,9 @@ validate_local_config() {
     check_choice MODEL_SOURCE "$MODEL_SOURCE" drive url
     check_choice FLASH_ATTN "$FLASH_ATTN" on off auto
     check_choice PRELOAD_MODEL "$PRELOAD_MODEL" ask none
+    check_choice RETRY_UNTIL_ASSIGNED "$RETRY_UNTIL_ASSIGNED" 0 1
+    check_choice ON_GPU_MISMATCH "$ON_GPU_MISMATCH" ask stop retry continue
+    [[ "$RETRY_INTERVAL_SEC" =~ ^[1-9][0-9]*$ ]] || die "$(msg bad_positive_int RETRY_INTERVAL_SEC "$RETRY_INTERVAL_SEC")"
 }
 
 # ---- Colab CLI & 共有 SSH 接続 ----
@@ -154,6 +159,12 @@ check_gpu() {
     warn "$(msg gpu_mismatch "$want")"
     case "$ON_GPU_MISMATCH" in
         continue) return 0 ;;
+        retry)
+            warn "$(msg gpu_mismatch_retrying "$RETRY_INTERVAL_SEC")"
+            stop_master
+            colab stop -s "$COLAB_SESSION" || true
+            return 2
+            ;;
         stop) REPLY=n ;;
         *) ask "$(msg gpu_continue_prompt)" || REPLY=n ;;
     esac
@@ -163,6 +174,57 @@ check_gpu() {
     stop_master
     colab stop -s "$COLAB_SESSION" || true
     die "$(msg gpu_aborted)"
+}
+
+# ランタイムを作成（または既存を再利用）し、SSH 接続と GPU 確認まで完了させる。
+# RETRY_UNTIL_ASSIGNED=1 のときは GPU を確保できるまで RETRY_INTERVAL_SEC 間隔で繰り返す。
+ensure_runtime() {
+    local new_args=(-s "$COLAB_SESSION" --gpu "$GPU")
+    [[ "$HIGH_MEM" == 1 ]] && new_args+=(--high-mem)
+
+    local attempt=0 out rc gpu_rc
+    while true; do
+        if session_exists; then
+            log "$(msg runtime_exists "$COLAB_SESSION")"
+        else
+            attempt=$((attempt + 1))
+            stop_master
+            if (( attempt == 1 )); then
+                log "$(msg runtime_creating "colab new ${new_args[*]}")"
+            fi
+            rc=0
+            out="$(colab new "${new_args[@]}" 2>&1)" || rc=$?
+            # Ctrl+C 等のシグナル終了は即座に抜ける
+            if (( rc >= 128 )); then
+                exit "$rc"
+            fi
+            if (( rc != 0 )); then
+                if [[ -n "${out//[[:space:]]/}" ]]; then
+                    printf '%s\n' "$out" | tail -n 5 | sed 's/^/    /' >&2
+                fi
+                if [[ "$RETRY_UNTIL_ASSIGNED" != 1 ]]; then
+                    die "$(msg runtime_create_failed "$GPU")"
+                fi
+                warn "$(msg runtime_retry_wait "$GPU" "$attempt" "$RETRY_INTERVAL_SEC")"
+                sleep "$RETRY_INTERVAL_SEC"
+                continue
+            fi
+            printf '%s\n' "$out"
+            if (( attempt > 1 )); then
+                log "$(msg runtime_assigned_after_retry "$attempt")"
+            fi
+        fi
+
+        log "$(msg ssh_connecting)"
+        wait_ssh
+        gpu_rc=0
+        check_gpu || gpu_rc=$?
+        if (( gpu_rc == 2 )); then
+            sleep "$RETRY_INTERVAL_SEC"
+            continue
+        fi
+        return "$gpu_rc"
+    done
 }
 
 # ---- Google ドライブ & Drive API ----
@@ -187,6 +249,8 @@ parse_drive_flags() {
             --drive) USE_DRIVE=1 ;;
             --no-drive) USE_DRIVE=0 ;;
             --drive-api) USE_DRIVE=api ;;
+            --retry) RETRY_UNTIL_ASSIGNED=1 ;;
+            --no-retry) RETRY_UNTIL_ASSIGNED=0 ;;
             *) ARGS+=("$a") ;;
         esac
     done

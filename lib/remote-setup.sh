@@ -295,7 +295,7 @@ ensure_llama_server() {
     cp -a "$server_bin" "$STAGE_DIR/bin.new/llama-server"
     while IFS= read -r -d '' sofile; do
         cp -a "$sofile" "$STAGE_DIR/bin.new/"
-    done < <(find "$src_dir/build" -maxdepth 3 \( -name 'libllama*.so*' -o -name 'libggml*.so*' -o -name 'libmtmd*.so*' \) -print0 2>/dev/null)
+    done < <(find "$src_dir/build" -maxdepth 3 -name 'lib*.so*' -print0 2>/dev/null)
 
     verify_llama_bin "$STAGE_DIR/bin.new"
     rm -rf "$BIN_DIR" "$src_dir"

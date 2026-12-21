@@ -631,16 +631,23 @@ class ModelManager:
         catalog = model_sources.read_catalog_files(*self.catalog_files)
         presets = model_sources.read_presets_ini(*self.preset_files)
         meta = model_sources.read_model_meta(self.state_dir)
-        alias_to_staged = {}
-        for staged_id, mdata in meta.items():
-            for a in (mdata.get("aliases") or []):
-                alias_to_staged[a] = staged_id
+
+        # 実ファイル ID (owner__repo/stem 等) -> 表示・登録に使う安定した論理 ID (カタログ名やエイリアス) への対応表
+        file_to_preferred = {}
+        source_to_catalog_id = {item["source"]: cid for cid, item in catalog.items() if item.get("source")}
+        for file_id, mdata in meta.items():
+            pref = mdata.get("preferred_id") or ""
+            if not pref and mdata.get("source") in source_to_catalog_id:
+                pref = source_to_catalog_id[mdata["source"]]
+            if pref:
+                file_to_preferred[file_id] = pref
 
         combined = {}
 
         def upsert(mid, **updates):
             cur = combined.setdefault(mid, {
                 "id": mid,
+                "file_id": mid,
                 "on_vm": False,
                 "on_drive": False,
                 "in_catalog": False,
@@ -655,29 +662,25 @@ class ModelManager:
                     cur[k] = v
 
         for mid, g in ledger_groups.items():
+            disp = file_to_preferred.get(mid, mid)
             src = (ledger_entries.get(g["primary"]) or {}).get("url", "")
-            upsert(mid, in_catalog=bool(src), size=g["size"], primary=g["primary"], shards=g["shards"],
-                   mmproj=g["mmproj"], source=src)
+            upsert(disp, file_id=mid, in_catalog=bool(src), size=g["size"], primary=g["primary"],
+                   shards=g["shards"], mmproj=g["mmproj"], source=src)
 
         for mid, g in drive_groups.items():
             if g["complete"]:
-                upsert(mid, on_drive=True, size=g["size"], primary=g["primary"], shards=g["shards"],
-                       mmproj=g["mmproj"] or combined.get(mid, {}).get("mmproj", ""))
+                disp = file_to_preferred.get(mid, mid)
+                upsert(disp, file_id=mid, on_drive=True, size=g["size"], primary=g["primary"], shards=g["shards"],
+                       mmproj=g["mmproj"] or combined.get(disp, {}).get("mmproj", ""))
 
         for mid, g in vm_groups.items():
             if g["complete"]:
+                disp = file_to_preferred.get(mid, mid)
                 saved_mm = (meta.get(mid) or {}).get("mmproj_rel", "")
-                upsert(mid, on_vm=True, size=g["size"], primary=g["primary"], shards=g["shards"],
-                       mmproj=saved_mm or g["mmproj"] or combined.get(mid, {}).get("mmproj", ""))
+                upsert(disp, file_id=mid, on_vm=True, size=g["size"], primary=g["primary"], shards=g["shards"],
+                       mmproj=saved_mm or g["mmproj"] or combined.get(disp, {}).get("mmproj", ""))
 
         for mid, item in catalog.items():
-            staged_target = alias_to_staged.get(mid, "")
-            if staged_target and staged_target in combined and not item.get("explicit_alias"):
-                # 暗黙エイリアスに対応する実ファイルが既にステージ済みなら重複表示しない
-                combined[staged_target]["in_catalog"] = True
-                if item.get("mmproj") and not combined[staged_target].get("mmproj"):
-                    combined[staged_target]["mmproj"] = item["mmproj"]
-                continue
             cur = combined.get(mid)
             primary = cur["primary"] if cur else (item["filename"] or f"{mid}.gguf")
             upsert(mid, in_catalog=True, primary=primary, source=item["source"],
@@ -707,11 +710,16 @@ class ModelManager:
         if cid in discovered:
             return cid
         lower = cid.lower()
-        for mid in discovered:
-            if mid.lower() == lower:
+        for mid, info in discovered.items():
+            if mid.lower() == lower or str(info.get("file_id", "")).lower() == lower:
                 return mid
         # サブフォルダー省略での末尾ファイル名一致（一意のときのみ）
-        base_matches = [mid for mid in discovered if PurePosixPath(mid).name.lower() == PurePosixPath(cid).name.lower()]
+        base_name = PurePosixPath(cid).name.lower()
+        base_matches = [
+            mid for mid, info in discovered.items()
+            if PurePosixPath(mid).name.lower() == base_name
+            or PurePosixPath(str(info.get("file_id", ""))).name.lower() == base_name
+        ]
         if len(base_matches) == 1:
             return base_matches[0]
         return ""
@@ -790,11 +798,11 @@ class ModelManager:
                 if not matched:
                     matched = [g for g in groups.values() if stem_lower in g["id"].lower()]
 
-            # 同リポジトリ内に dflash 等の補助ドラフター GGUF が同梱されている場合、明示指定でなければ本体モデルを優先する
-            if len(matched) > 1 and not any(k in stem_lower for k in ("dflash", "draft")):
+            # 同リポジトリ内に dflash/dspark/mtp 等の補助ドラフター GGUF が同梱されている場合、明示指定でなければ本体モデルを優先する
+            if len(matched) > 1 and not any(k in stem_lower for k in ("dflash", "dspark", "mtp", "draft")):
                 non_drafter = [
                     g for g in matched
-                    if not re.search(r"(^|[-_/])(dflash[0-9]*|drafter)([-_.]|$)", g["id"].lower())
+                    if not re.search(r"(^|[-_/])(dflash[0-9]*|dspark[0-9]*|mtp[0-9]*|drafter)([-_.]|$)", g["id"].lower())
                 ]
                 if non_drafter:
                     matched = non_drafter
@@ -1218,6 +1226,7 @@ class ModelManager:
             popts = presets[cid]
             if "hf" in popts:
                 plan = self.resolve_hf_repo(popts["hf"], explicit_rev=revision, mmproj_spec=mmproj_spec)
+                plan["preferred_id"] = cid
                 plan["aliases"] = [cid]
                 return plan
             if "url" in popts:
@@ -1235,25 +1244,40 @@ class ModelManager:
                 c_src = c_item["source"]
                 if c_src.startswith("hf:"):
                     plan = self.resolve_hf_repo(c_src[3:], explicit_rev=revision, mmproj_spec=mmproj_spec)
+                    plan["preferred_id"] = cid
                     plan["aliases"] = aliases
                     return plan
                 plan = self._plan_from_url(c_src, explicit_filename=c_item["filename"], mmproj_spec=mmproj_spec)
+                plan["preferred_id"] = cid
                 plan["aliases"] = aliases
                 return plan
 
         if spec.startswith("hf:"):
-            # カタログに同じ hf: ソースが登録されていれば、そこに書かれた mmproj やエイリアスも引き継ぐ
+            pref_id = ""
+            # カタログに同じ hf: ソースが登録されていれば、そのカタログ ID・mmproj・エイリアスも引き継ぐ
             for k, c_item in catalog.items():
                 if c_item["source"] == spec:
+                    pref_id = pref_id or k
                     aliases.append(k)
                     if not mmproj_spec and c_item.get("mmproj"):
                         mmproj_spec = c_item["mmproj"]
             plan = self.resolve_hf_repo(spec[3:], explicit_pattern=pattern, explicit_rev=revision, mmproj_spec=mmproj_spec)
+            if pref_id:
+                plan["preferred_id"] = pref_id
             plan["aliases"] = aliases
             return plan
 
         if spec.startswith(("https://", "http://")):
+            pref_id = ""
+            for k, c_item in catalog.items():
+                if c_item["source"] == spec:
+                    pref_id = pref_id or k
+                    aliases.append(k)
+                    if not mmproj_spec and c_item.get("mmproj"):
+                        mmproj_spec = c_item["mmproj"]
             plan = self._plan_from_url(spec, mmproj_spec=mmproj_spec)
+            if pref_id:
+                plan["preferred_id"] = pref_id
             plan["aliases"] = aliases
             return plan
 
@@ -1272,7 +1296,8 @@ class ModelManager:
         matched_id = self.match_discovered_id(rel)
         if matched_id:
             info = self.discover_models()[matched_id]
-            for p_key in (matched_id, PurePosixPath(matched_id).name):
+            file_id = info.get("file_id") or matched_id
+            for p_key in (matched_id, file_id, PurePosixPath(matched_id).name, PurePosixPath(file_id).name):
                 if p_key in presets and not mmproj_spec and presets[p_key].get("mmproj"):
                     mmproj_spec = presets[p_key]["mmproj"]
                 if p_key in catalog and not mmproj_spec and catalog[p_key].get("mmproj"):
@@ -1280,10 +1305,12 @@ class ModelManager:
             src_url = info.get("source", "")
             if src_url.startswith("hf:") and not info["on_vm"] and not info["on_drive"]:
                 plan = self.resolve_hf_repo(src_url[3:], explicit_rev=revision, mmproj_spec=mmproj_spec)
+                plan["preferred_id"] = matched_id
                 plan["aliases"] = list(set(aliases + [matched_id]))
                 return plan
             if src_url.startswith(("https://", "http://")) and not info["on_vm"] and not info["on_drive"]:
                 plan = self._plan_from_url(src_url, explicit_filename=PurePosixPath(info["primary"]).name, mmproj_spec=mmproj_spec)
+                plan["preferred_id"] = matched_id
                 plan["aliases"] = list(set(aliases + [matched_id]))
                 return plan
             ledger_entries = self.ledger.entries()
@@ -1297,11 +1324,12 @@ class ModelManager:
                 mm_rel = mm_item["rel"]
                 files_plan.append(mm_item)
             return {
-                "id": matched_id,
+                "id": file_id,
+                "preferred_id": matched_id if matched_id != file_id else "",
                 "primary": info["primary"],
                 "mmproj": mm_rel,
                 "files": files_plan,
-                "recorded_source": "",
+                "recorded_source": src_url,
                 "aliases": aliases,
             }
 
@@ -1387,8 +1415,10 @@ class ModelManager:
                 if self.drive_mounted() and all((self.drive_models / item["rel"]).is_file() for item in plan["files"]):
                     print(f"[model] {t('direct_fuse', name=plan['id'])}", flush=True)
                     mm_path = str(self.drive_models / plan["mmproj"]) if plan["mmproj"] else ""
+                    public_id = plan.get("preferred_id") or plan["id"]
                     return {
-                        "id": plan["id"],
+                        "id": public_id,
+                        "file_id": plan["id"],
                         "model_path": str(self.drive_models / plan["primary"]),
                         "mmproj_path": mm_path,
                         "direct_fuse": True,
@@ -1406,15 +1436,19 @@ class ModelManager:
                 )
 
             mm_path = str(self.vm_models / plan["mmproj"]) if plan["mmproj"] else ""
+            public_id = plan.get("preferred_id") or plan["id"]
             model_sources.update_model_meta(
                 self.state_dir,
                 plan["id"],
                 mmproj_rel=plan["mmproj"],
                 mmproj_path=mm_path,
+                preferred_id=plan.get("preferred_id", ""),
+                source=plan.get("recorded_source", ""),
                 aliases=plan.get("aliases") or (),
             )
             return {
-                "id": plan["id"],
+                "id": public_id,
+                "file_id": plan["id"],
                 "model_path": str(self.vm_models / plan["primary"]),
                 "mmproj_path": mm_path,
                 "direct_fuse": False,

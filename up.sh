@@ -30,21 +30,8 @@ main() {
     log "$(msg units_left)"
     colab usage 2>/dev/null | sed 's/^/    /' || true
 
-    # 1. ランタイム
-    if session_exists; then
-        log "$(msg runtime_exists "$COLAB_SESSION")"
-    else
-        local new_args=(-s "$COLAB_SESSION" --gpu "$GPU")
-        [[ "$HIGH_MEM" == 1 ]] && new_args+=(--high-mem)
-        stop_master
-        log "$(msg runtime_creating "colab new ${new_args[*]}")"
-        colab new "${new_args[@]}" || die "$(msg runtime_create_failed "$GPU")"
-    fi
-
-    # 2. SSH・GPU・Google ドライブ
-    log "$(msg ssh_connecting)"
-    wait_ssh
-    check_gpu
+    # 1. ランタイム・SSH・GPU・Google ドライブ
+    ensure_runtime
     ensure_drive
     ensure_drive_api
     upload_files

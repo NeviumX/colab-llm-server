@@ -281,7 +281,7 @@ def read_model_meta(state_dir):
         return {}
 
 
-def update_model_meta(state_dir, model_id, mmproj_rel="", mmproj_path="", aliases=()):
+def update_model_meta(state_dir, model_id, mmproj_rel="", mmproj_path="", preferred_id="", source="", aliases=()):
     if not state_dir or not model_id:
         return
     state_dir = Path(state_dir)
@@ -294,10 +294,16 @@ def update_model_meta(state_dir, model_id, mmproj_rel="", mmproj_path="", aliase
             cur["mmproj_rel"] = mmproj_rel
         if mmproj_path:
             cur["mmproj_path"] = mmproj_path
+        if preferred_id:
+            cur["preferred_id"] = preferred_id
+        if source:
+            cur["source"] = source
         existing_aliases = set(cur.get("aliases") or [])
         for a in (aliases or ()):
             if a and a != model_id:
                 existing_aliases.add(a)
+        if preferred_id and preferred_id != model_id:
+            existing_aliases.add(preferred_id)
         if existing_aliases:
             cur["aliases"] = sorted(existing_aliases)
         meta[model_id] = cur
@@ -382,11 +388,13 @@ def read_presets_ini(*paths):
 
 def format_models_ini(global_opts, model_sections):
     """llama-server --models-preset に渡す INI テキストを生成する。"""
-    out = ["[*]"]
-    for k, v in global_opts.items():
-        if v is not None and str(v) != "":
-            out.append(f"{k} = {v}")
-    out.append("")
+    out = []
+    if global_opts:
+        out.append("[*]")
+        for k, v in global_opts.items():
+            if v is not None and str(v) != "":
+                out.append(f"{k} = {v}")
+        out.append("")
     for mid in sorted(model_sections):
         opts = model_sections[mid]
         out.append(f"[{mid}]")
